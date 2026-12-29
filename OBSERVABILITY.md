@@ -345,6 +345,64 @@ Load averages 0.00/0.00/0.00; vmstat ten-sample observation showed 99–100% CPU
 
 After all four sources are collecting, establish common fields and severity conventions, reusable LogsQL queries and normal activity baselines. Evaluate vmalert with LogsQL and independent notification routing (e.g. Alertmanager); avoid installing additional services until resource usage is measured. Prioritise meaningful backup failures, loop protection, repeated authentication failures and service instability. No alerting, metrics stack, API polling or MCP deployed yet.
 
+### Daily Google Drive export and LLM-assisted review (29 December 2026)
+
+The selected approach is asynchronous analysis via Google Drive, rather than a public MCP endpoint. Keep original logs in VictoriaLogs; export aggregates and raw samples without diagnostic suppression. The operator confirmed enabling the daily timer.
+
+Exporter v0.3: `/home/pi/observability-export.sh`, Bash with curl, jq and root-configured rclone via non-interactive sudo. Manual arguments (default 1h) include 1h, 24h and 7d; daily mode selects the previous Europe/London calendar day using a half-open UTC time interval. Manual reports overwrite `latest-report.txt`; daily reports use `daily/YYYY-MM-DD.txt` under the configured private Google Drive observability directory (set BASE to the desired remote path; personal folder name omitted from this public document). The local latest report is retained at `/home/pi/observability-report.txt` with mode 0600.
+
+Report format: header with generation time, window, total events, grouped coverage and row counts; overview grouped by host/hostname, service/container/app and severity; up to 5,000 exact message patterns with counts and first/last timestamps; up to 50 recent raw events per observed source with original fields; end marker. Failed queries abort publication. Daily retention runs only after successful upload, deleting dated TXT reports older than seven completed calendar days within the dedicated daily directory. Manual exports do not rotate files. Raw logs may contain sensitive information; restrict Drive sharing.
+
+Service `/etc/systemd/system/observability-export.service`:
+
+```ini
+[Unit]
+Description=Daily infrastructure observability export
+Wants=network-online.target
+After=network-online.target victorialogs.service
+Requires=victorialogs.service
+
+[Service]
+Type=oneshot
+User=pi
+Group=pi
+Environment=HOME=/home/pi
+Environment=TZ=Europe/London
+ExecStart=/home/pi/observability-export.sh daily
+TimeoutStartSec=30min
+Nice=10
+UMask=0077
+```
+
+Timer `/etc/systemd/system/observability-export.timer`:
+
+```ini
+[Unit]
+Description=Daily infrastructure observability export timer
+
+[Timer]
+OnCalendar=*-*-* 00:15:00 Europe/London
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl start observability-export.service
+sudo journalctl -u observability-export.service -n 100 --no-pager
+sudo systemctl enable --now observability-export.timer
+systemctl list-timers --all | grep observability
+```
+
+Persistent timer catch-up does not reconstruct multiple missed days. Timer enabled per operator; actual v0.3 service output, full-day coverage, half-open query syntax and retention deletion have not been independently verified. The preceding v0.2 one-hour report was successfully retrieved through Drive: 1,611 events, 1,213 patterns, 100% grouped coverage, 313 raw samples across nine observed sources, approximately 580 KB. Full-day coverage may be lower with the current pattern cap. Raw sampling did not include CEF events, so their field extraction remains unresolved.
+
+Initial investigations: obsolete Home Assistant Glances integrations for both Pis were removed after five connectivity errors in the one-hour report; verify absence in a subsequent non-overlapping window. Kitchen AP U6-Lite firmware 6.7.63 generated 124 bond0 interface-check errors in the same hour; SSH inspection confirmed no bond0 interface or configuration reference. The matching vendor release discussion reportedly identifies the message as safe to ignore; root cause and any relationship to loop protection are not established. Preserve these logs rather than suppressing them. Home Assistant journal ERR severity can also contain embedded INFO messages.
+
+Next: manually invoked Infrastructure Review skill (daily, weekly and focused investigation modes), persistent known-issues knowledge outside rotating reports, and full-day export validation. No automated analytical briefing or external notification service deployed. Functional checks and optional MCP remain future work.
+
 ## Phase 3: functional checks
 
 Health checks should run with timeouts and publish structured outcomes including host, check name, status and duration. Do not rely exclusively on systemd's active state.
