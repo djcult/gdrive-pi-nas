@@ -1,6 +1,6 @@
 # Pi NAS observability
 
-**Status:** Design agreed, not yet deployed (December 2026).
+**Status:** NAS collection deployed and tested (29 December 2026); streamer, HAOS and UniFi pending.
 
 ## Purpose
 
@@ -19,7 +19,7 @@ Keep three concerns distinct:
 | Component | Initial role |
 |---|---|
 | VictoriaLogs | Central structured log store and built-in web log explorer |
-| Vector | Collect and forward systemd journal entries from the NAS and streamer |
+| Vector | Collect journals from NAS, streamer and HAOS (add-on planned) |
 | systemd | Manage both components as native services |
 | Functional checks | Later: lightweight scripts and systemd timers |
 | vmalert / notification delivery | Later: evaluate alerts and deliver independent notifications |
@@ -27,7 +27,7 @@ Keep three concerns distinct:
 
 VictoriaLogs was selected over Grafana Loki, OpenObserve and systemd-journal-remote. OpenObserve offers attractive integrated dashboards, metrics, alerting and MCP functionality, but adds resource and access-control concerns. The NAS has only 2 GiB RAM and is primarily a storage and backup server. VictoriaLogs offers a focused log database, an HTTP query API (LogsQL), a built-in explorer, and an official read-only MCP implementation.
 
-No Docker, Grafana, cloud service or Home Assistant dependency is required for the initial deployment. Home Assistant may eventually be a source of logs, **not** the notification layer.
+No Docker, Grafana, cloud service or Home Assistant dependency is required for the initial deployment. Home Assistant is a planned source of logs, **not** the notification layer.
 
 ## Phase 1: centralised logging
 
@@ -37,6 +37,8 @@ flowchart LR
     SJ[Streamer systemd journal] --> SV[Vector on streamer]
     NV --> VL[VictoriaLogs on NAS]
     SV --> VL
+    HA[HAOS Vector add-on] --> VL
+    U[UniFi syslog] --> VL
     VL --> UI[LAN log explorer]
 ```
 
@@ -62,7 +64,7 @@ Preserve informational events as well as failures, but review journal and applic
 
 ### Initial acceptance criteria
 
-- [ ] Record existing memory, CPU, swap and disk usage before installation.
+- [x] Record existing NAS memory, CPU, swap and disk usage before installation.
 - [ ] Confirm the selected VictoriaLogs and Vector versions run on the target ARM64 systems.
 - [ ] Verify the NAS data path and mount dependency; test recovery after a normal reboot.
 - [ ] Generate a harmless uniquely identifiable journal message on each Pi and find it in the log explorer with the correct host and timestamp.
@@ -70,9 +72,155 @@ Preserve informational events as well as failures, but review journal and applic
 - [ ] Verify that temporarily interrupted delivery resumes from a bounded local buffer without losing the test events, within the configured limits.
 - [ ] Check resource use at idle, during ingestion, during searches and during a normal backup/sync cycle. NAS responsiveness takes priority over observability.
 - [ ] Verify retention, storage usage, and that ingestion and the query interface are inaccessible from untrusted networks.
-- [ ] Add the tested installation and recovery commands, service definitions and Vector configuration to this repository.
+- [x] Add tested NAS installation and recovery commands, service definitions and Vector configuration to this repository.
 
-## Phase 2: functional checks and alerting
+## NAS deployment record (29 December 2026)
+
+Debian 13.8 (trixie), aarch64, VictoriaLogs v1.57.0 and Vector v0.64.0. Baseline RAM used 554 MiB, available 1.4 GiB; after initial ingestion 755 MiB used, 1.2 GiB available, swap unchanged at 28 MiB. Combined process RSS approximately 215 MiB (may include shared memory). NVMe 832 GiB available; initial database 5.2 MiB and Vector data 58 MiB.
+
+### VictoriaLogs installation
+
+Download the pinned official ARM64 archive, verify its published checksum where available, extract and install:
+
+```bash
+VERSION=v1.57.0
+curl -fLO "https://github.com/VictoriaMetrics/VictoriaLogs/releases/download/${VERSION}/victoria-logs-linux-arm64-${VERSION}.tar.gz"
+tar -xzf "victoria-logs-linux-arm64-${VERSION}.tar.gz"
+sudo install -m 0755 victoria-logs-prod /usr/local/bin/victoria-logs
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin victorialogs
+mountpoint -q /mnt/nasdata && sudo install -d -m 0750 -o victorialogs -g victorialogs /mnt/nasdata/victorialogs
+```
+
+Installed service at `/etc/systemd/system/victorialogs.service`:
+
+```ini
+[Unit]
+Description=VictoriaLogs
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=/mnt/nasdata
+ConditionPathIsMountPoint=/mnt/nasdata
+
+[Service]
+Type=simple
+User=victorialogs
+Group=victorialogs
+ExecStart=/usr/local/bin/victoria-logs \
+    -storageDataPath=/mnt/nasdata/victorialogs \
+    -retentionPeriod=30d \
+    -retention.maxDiskSpaceUsageBytes=10GiB \
+    -memory.allowedBytes=256MiB \
+    -httpListenAddr=0.0.0.0:9428
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGINT
+TimeoutStopSec=60
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/mnt/nasdata/victorialogs
+PrivateTmp=true
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Run `sudo systemctl daemon-reload` and `sudo systemctl enable --now victorialogs`. The memory allowance is not a hard RSS limit; disk threshold is not a strict quota. HTTP is unauthenticated: restrict port 9428 to trusted LAN clients at the firewall, never forward it to the internet. Firewall isolation still needs verification. Explorer: `http://nas:9428/select/vmui/`.
+
+### Vector installation
+
+Use the official APT setup script (review before execution), install Vector, stop the default service, and grant journal access:
+
+```bash
+curl -fsSL --proto '=https' --proto-redir '=https' https://install.datadoghq.com/vector/setup.sh -o vector-setup.sh
+bash vector-setup.sh
+sudo apt-get install vector
+sudo systemctl stop vector
+sudo usermod -aG systemd-journal vector
+mountpoint -q /mnt/nasdata && sudo install -d -m 0750 -o vector -g vector /mnt/nasdata/vector
+```
+
+Tested version 0.64.0; check installed version before reuse. Final `/etc/vector/vector.yaml`:
+
+```yaml
+data_dir: /mnt/nasdata/vector
+
+sources:
+  system_journal:
+    type: journald
+    current_boot_only: true
+    since_now: false
+    exclude_units:
+      - vector.service
+
+transforms:
+  normalize_journal:
+    type: remap
+    inputs:
+      - system_journal
+    source: |
+      if exists(.PRIORITY) {
+        priority = to_int(.PRIORITY) ?? -1
+        level, err = to_syslog_level(priority)
+        if err == null {
+          .PRIORITY = upcase(level)
+        }
+      }
+
+sinks:
+  victorialogs:
+    type: http
+    inputs:
+      - normalize_journal
+    uri: "http://127.0.0.1:9428/insert/jsonline?_stream_fields=host&_msg_field=message&_time_field=timestamp"
+    compression: gzip
+    encoding:
+      codec: json
+    framing:
+      method: newline_delimited
+    healthcheck:
+      enabled: false
+    buffer:
+      type: disk
+      max_size: 536870912
+      when_full: block
+```
+
+Drop-in `/etc/systemd/system/vector.service.d/storage.conf`:
+
+```ini
+[Unit]
+RequiresMountsFor=/mnt/nasdata
+ConditionPathIsMountPoint=/mnt/nasdata
+After=victorialogs.service
+```
+
+Validate with `sudo -u vector vector validate /etc/vector/vector.yaml`, reload systemd and enable/start Vector. Preserve source/sink IDs and data directory across upgrades. Vector's own journal is excluded to prevent feedback; inspect it locally. Current-boot-only collection is intentional. The deprecated remap_priority option was replaced and INFO, WARNING and ERR mappings tested.
+
+### Verification and recovery
+
+```bash
+systemctl is-active victorialogs vector
+curl -fsS http://localhost:9428/health
+logger -t observability-test "NAS ingestion test"
+curl -fsS http://localhost:9428/select/logsql/query --data-urlencode 'query=_time:5m "NAS ingestion test"'
+sudo journalctl -u vector -u victorialogs --since today --no-pager
+curl -fsS http://localhost:9428/metrics | grep -Ei 'error|drop|discard' | grep -v '^#'
+ps -C vector,victoria-logs -o pid,comm,rss,%mem,%cpu,etime
+```
+
+Confirmed manual JSON ingestion, journal ingestion, LAN explorer, zero VictoriaLogs error/drop counters at initial check, and recovery of 100 tagged test messages during a temporary database outage and during a graceful Vector restart with the database offline (operator-confirmed). For repeat testing, stop VictoriaLogs, generate 100 uniquely tagged messages with logger, wait 30 seconds, optionally restart Vector, start VictoriaLogs, wait for retries to drain, and query the tag with `| stats count() as received`. Always restore both services after testing. This does not establish crash/power-loss durability.
+
+Known warning: Vector startup statvfs permission denied during partition enumeration. Direct checks as vector confirmed NVMe capacity and writable data directory; cause not established. No permission relaxation made. Connection retries and sustained failure messages during deliberate outages are expected. The unused nas-temps.timer was disabled after its routine lifecycle messages accounted for roughly 82% of the initial log sample.
+
+Pending: reboot/missing-mount test, sustained load during backups, retention behaviour and firewall isolation. Streamer next; HAOS Vector add-on requires review, UniFi native syslog receiver/port and coverage require validation.
+
+## Phase 2: analysis and alerting
+
+After all four sources are collecting, establish common fields and severity conventions, reusable LogsQL queries and normal activity baselines. Evaluate vmalert with LogsQL and independent notification routing (e.g. Alertmanager); avoid installing additional services until resource usage is measured. Prioritise meaningful backup failures, loop protection, repeated authentication failures and service instability. No alerting, metrics stack, API polling or MCP deployed yet.
+
+## Phase 3: functional checks
 
 Health checks should run with timeouts and publish structured outcomes including host, check name, status and duration. Do not rely exclusively on systemd's active state.
 
@@ -95,10 +243,10 @@ Candidates for alerting include vmalert with appropriate notification routing (f
 
 Hosting the central monitor on the NAS creates a blind spot if the NAS itself fails. Eventually run independent availability or heartbeat monitoring on another host or an external service. The monitor should not declare the infrastructure healthy simply because it receives no new errors.
 
-## Phase 3: additional sources
+## Additional source details (phase 1, except metrics)
 
-- UniFi: forward syslog/CEF events to the collector, including loop protection, port changes and WAN interruptions.
-- Home Assistant: collect integration, automation and unexpected restart errors.
+- UniFi: forward native syslog/CEF events directly to VictoriaLogs, including loop protection, port changes and WAN interruptions.
+- Home Assistant OS: evaluate community Vector add-on for journal collection, permissions and buffering.
 - Loudness: collect application errors and ALSA/playback failures from the streamer journal when it is installed as a service.
 - System metrics: consider CPU, memory, temperature, disk and network telemetry separately when needed, subject to the NAS's resource budget.
 
