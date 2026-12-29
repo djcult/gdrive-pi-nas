@@ -1,6 +1,6 @@
 # Pi NAS observability
 
-**Status:** NAS, streamer and UniFi SIEM/Netconsole collection deployed (29 December 2026); HAOS pending.
+**Status:** All four sources collecting (29 December 2026); Phase 1 deployment milestone reached, operational acceptance tests remain.
 
 ## Purpose
 
@@ -19,7 +19,7 @@ Keep three concerns distinct:
 | Component | Initial role |
 |---|---|
 | VictoriaLogs | Central structured log store and built-in web log explorer |
-| Vector | Collect journals from NAS, streamer and HAOS (add-on planned) |
+| Vector | Collect journals from NAS, streamer and HAOS |
 | systemd | Manage both components as native services |
 | Functional checks | Later: lightweight scripts and systemd timers |
 | vmalert / notification delivery | Later: evaluate alerts and deliver independent notifications |
@@ -27,7 +27,7 @@ Keep three concerns distinct:
 
 VictoriaLogs was selected over Grafana Loki, OpenObserve and systemd-journal-remote. OpenObserve offers attractive integrated dashboards, metrics, alerting and MCP functionality, but adds resource and access-control concerns. The NAS has only 2 GiB RAM and is primarily a storage and backup server. VictoriaLogs offers a focused log database, an HTTP query API (LogsQL), a built-in explorer, and an official read-only MCP implementation.
 
-No Docker, Grafana, cloud service or Home Assistant dependency is required for the initial deployment. Home Assistant is a planned source of logs, **not** the notification layer.
+No Docker, Grafana, cloud service or Home Assistant dependency is required for the initial deployment. Home Assistant is a source of logs, **not** the notification layer.
 
 ## Phase 1: centralised logging
 
@@ -218,7 +218,7 @@ Confirmed manual JSON ingestion, journal ingestion, LAN explorer, zero VictoriaL
 
 Known warning: Vector startup statvfs permission denied during partition enumeration. Direct checks as vector confirmed NVMe capacity and writable data directory; cause not established. No permission relaxation made. Connection retries and sustained failure messages during deliberate outages are expected. The unused nas-temps.timer was disabled after its routine lifecycle messages accounted for roughly 82% of the initial log sample.
 
-Pending: reboot/missing-mount test, sustained load during backups, retention behaviour and firewall isolation. Streamer and UniFi deployed (see below); HAOS Vector add-on requires review. UniFi event coverage and sustained volume remain to be assessed.
+Pending: reboot/missing-mount test, sustained load during backups, retention behaviour and firewall isolation. Streamer and UniFi deployed (see below); HAOS deployed (see below). UniFi event coverage and sustained volume remain to be assessed.
 
 ## Streamer deployment (29 December 2026)
 
@@ -247,7 +247,7 @@ curl -fsS http://nas:9428/select/logsql/query --data-urlencode 'query=_time:15m 
 
 Vector data initially 5.8 MiB. No startup errors or statvfs warning. Short vmstat sample showed 98–100% idle, no I/O wait or ongoing swap-out, minor swap-in. No tuning planned. Playback impact, reboot and remote outage recovery remain to be tested; full persistence test not repeated because the same buffering mechanism was tested on NAS.
 
-Next: HAOS log collection.
+HAOS log collection is documented below.
 
 ## UniFi deployment (29 December 2026)
 
@@ -321,6 +321,26 @@ curl -fsS http://localhost:9428/select/logsql/query \
 
 Verified 13 Netconsole messages from a real device and one local test message. Keep SIEM debug off for now; review diagnostic volume and relevance before enabling additional verbosity. UDP is best-effort: neither a receiver disk buffer nor downstream retries can recover datagrams lost before receipt. Restrict UDP 5514/5515 to trusted local senders and HTTP 9428 to trusted LAN clients; firewall isolation remains unverified. Never expose these listeners directly to the Internet.
 
+## HAOS deployment (29 December 2026)
+
+Installed the [Thomas Wiebe Vector add-on](https://github.com/twiebe/hassos-addons), stable channel. Operator confirmed ingestion in VictoriaLogs. The built-in VictoriaLogs endpoint uses the NAS HTTP port 9428. A custom YAML override was proposed with journal source, self-container exclusion, stable host field, priority normalization and a 300 MiB disk buffer under /data. The final active configuration and whether the override was applied have not been confirmed; do not assume persistent buffering or self-log exclusion is active. Core, Supervisor and add-on coverage still needs verification. Successful automation runs and entity state changes are not necessarily present in diagnostic logs.
+
+## Full deployment NAS performance baseline (29 December 2026, 20:25)
+
+| Metric | Before deployment | NAS only | All sources |
+|---|---:|---:|---:|
+| RAM used | 554 MiB | 755 MiB | 872 MiB |
+| Available RAM | 1.4 GiB | 1.2 GiB | 1.1 GiB |
+| Swap used | 28 MiB | 28 MiB | 34 MiB |
+| VictoriaLogs RSS | — | 127 MiB | 248 MiB |
+| Vector RSS | — | 88 MiB | 90 MiB |
+| VictoriaLogs lifetime average CPU | — | 0.1% | 0.4% |
+| Vector lifetime average CPU | — | 2.1% | 0.1% |
+| VictoriaLogs disk | — | 5.2 MiB | 30 MiB |
+| Vector disk | — | 58 MiB | 58 MiB |
+
+Load averages 0.00/0.00/0.00; vmstat ten-sample observation showed 99–100% CPU idle, zero swap-in/out and zero I/O wait. NVMe 832 GiB available, 11% used. Combined process RSS approximately 337 MiB (may double-count shared pages). systemd MemoryCurrent/MemoryPeak unavailable. VictoriaLogs had run about 61 minutes and Vector 38 minutes. This is an early idle snapshot, not a sustained load or retention test. No performance tuning recommended at present. Backup/sync load, reboot, retention and firewall tests remain open.
+
 ## Phase 2: analysis and alerting
 
 After all four sources are collecting, establish common fields and severity conventions, reusable LogsQL queries and normal activity baselines. Evaluate vmalert with LogsQL and independent notification routing (e.g. Alertmanager); avoid installing additional services until resource usage is measured. Prioritise meaningful backup failures, loop protection, repeated authentication failures and service instability. No alerting, metrics stack, API polling or MCP deployed yet.
@@ -351,7 +371,7 @@ Hosting the central monitor on the NAS creates a blind spot if the NAS itself fa
 ## Additional source details (phase 1, except metrics)
 
 - UniFi: SIEM syslog and optional Netconsole deployed; evaluate event taxonomy, CEF fields, activity volume and coverage (including loop protection, port changes and WAN interruptions).
-- Home Assistant OS: evaluate community Vector add-on for journal collection, permissions and buffering.
+- Home Assistant OS: Vector add-on ingestion confirmed; verify journal coverage, final configuration and buffering.
 - Loudness: collect application errors and ALSA/playback failures from the streamer journal when it is installed as a service.
 - System metrics: consider CPU, memory, temperature, disk and network telemetry separately when needed, subject to the NAS's resource budget.
 
