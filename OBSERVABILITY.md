@@ -1,6 +1,6 @@
 # Pi NAS observability
 
-**Status:** NAS and streamer collection deployed (29 December 2026); HAOS and UniFi pending.
+**Status:** NAS, streamer and UniFi SIEM/Netconsole collection deployed (29 December 2026); HAOS pending.
 
 ## Purpose
 
@@ -38,7 +38,8 @@ flowchart LR
     NV --> VL[VictoriaLogs on NAS]
     SV --> VL
     HA[HAOS Vector add-on] --> VL
-    U[UniFi syslog] --> VL
+    U[UniFi SIEM syslog UDP 5514] --> VL
+    UN[UniFi Netconsole UDP 5515] --> NV
     VL --> UI[LAN log explorer]
 ```
 
@@ -110,7 +111,10 @@ ExecStart=/usr/local/bin/victoria-logs \
     -retentionPeriod=30d \
     -retention.maxDiskSpaceUsageBytes=10GiB \
     -memory.allowedBytes=256MiB \
-    -httpListenAddr=0.0.0.0:9428
+    -httpListenAddr=0.0.0.0:9428 \
+    -syslog.listenAddr.udp=:5514 \
+    -syslog.useRemoteIP.udp=true \
+    -syslog.streamFields.udp='["hostname","app_name"]'
 Restart=on-failure
 RestartSec=5
 KillSignal=SIGINT
@@ -141,7 +145,7 @@ sudo usermod -aG systemd-journal vector
 mountpoint -q /mnt/nasdata && sudo install -d -m 0750 -o vector -g vector /mnt/nasdata/vector
 ```
 
-Tested version 0.64.0; check installed version before reuse. Final `/etc/vector/vector.yaml`:
+Tested version 0.64.0; check installed version before reuse. Baseline `/etc/vector/vector.yaml` for journal collection (add the NAS-only Netconsole extension below):
 
 ```yaml
 data_dir: /mnt/nasdata/vector
@@ -214,13 +218,13 @@ Confirmed manual JSON ingestion, journal ingestion, LAN explorer, zero VictoriaL
 
 Known warning: Vector startup statvfs permission denied during partition enumeration. Direct checks as vector confirmed NVMe capacity and writable data directory; cause not established. No permission relaxation made. Connection retries and sustained failure messages during deliberate outages are expected. The unused nas-temps.timer was disabled after its routine lifecycle messages accounted for roughly 82% of the initial log sample.
 
-Pending: reboot/missing-mount test, sustained load during backups, retention behaviour and firewall isolation. Streamer deployed (see below); HAOS Vector add-on requires review, UniFi native syslog receiver/port and coverage require validation.
+Pending: reboot/missing-mount test, sustained load during backups, retention behaviour and firewall isolation. Streamer and UniFi deployed (see below); HAOS Vector add-on requires review. UniFi event coverage and sustained volume remain to be assessed.
 
 ## Streamer deployment (29 December 2026)
 
 Raspberry Pi 4, ARM64 Debian 13.7, 905 MiB RAM, 5.2 GiB free on local boot filesystem. Vector 0.64.0 installed using the same APT procedure as NAS. Confirmed DNS resolution and HTTP 200 from `http://nas:9428/health`.
 
-Reuse the NAS Vector YAML exactly except:
+Reuse the NAS baseline journal-only Vector YAML (omit the NAS-only Netconsole source, transform and sink input) except:
 - `data_dir: /var/lib/vector` (local storage, independent of NFS).
 - Sink URI: `http://nas:9428/insert/jsonline?_stream_fields=host&_msg_field=message&_time_field=timestamp`.
 - Disk buffer `max_size: 314572800` (300 MiB). The original 256 MiB failed validation because Vector requires at least 268435488 bytes.
@@ -243,7 +247,79 @@ curl -fsS http://nas:9428/select/logsql/query --data-urlencode 'query=_time:15m 
 
 Vector data initially 5.8 MiB. No startup errors or statvfs warning. Short vmstat sample showed 98–100% idle, no I/O wait or ongoing swap-out, minor swap-in. No tuning planned. Playback impact, reboot and remote outage recovery remain to be tested; full persistence test not repeated because the same buffering mechanism was tested on NAS.
 
-Next: UniFi native syslog, then HAOS.
+Next: HAOS log collection.
+
+## UniFi deployment (29 December 2026)
+
+### SIEM / syslog
+
+UniFi Network forwards activity and device information directly to the NAS VictoriaLogs native UDP syslog listener on port 5514. Enable all available activity categories initially; leave the optional SIEM debug messages disabled to limit noise. Use the NAS IPv4 address or a hostname whose resolution on the sending device has been verified.
+
+The VictoriaLogs systemd unit above contains the three additional syslog flags. After changing the unit, reload systemd and restart VictoriaLogs:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl restart victorialogs
+sudo ss -lunp | grep 5514
+logger --udp --server 127.0.0.1 --port 5514 \
+  --rfc5424 --tag observability-test "Syslog ingestion test RFC5424"
+sleep 3
+curl -fsS http://localhost:9428/select/logsql/query \
+  --data-urlencode 'query=_time:15m "Syslog ingestion test"'
+```
+
+Test confirmed RFC5424 ingestion, parsed hostname/app name, severity and remote IP. A test using the default logger format also succeeded with 127.0.0.1, whereas localhost did not; a likely explanation is IPv6 resolution against the observed IPv4 UDP listener (not independently verified). Actual UniFi events were then confirmed in the explorer. Exact CEF field extraction and coverage across all devices/event types have not yet been validated.
+
+```logsql
+_time:15m format:* remote_ip:* | stats by (remote_ip, hostname, app_name) count() as logs | sort by (logs) desc
+```
+
+### Optional Netconsole extension
+
+Netconsole carries raw device kernel diagnostics independently of SIEM events. The NAS received kernel messages from a real UniFi device, including netpoll setup and console enablement. The payload is not ordinary RFC5424 syslog; use Vector's UDP socket source rather than the VictoriaLogs syslog parser. Configure UniFi Netconsole to send to the NAS on UDP port 5515.
+
+Extend the existing NAS Vector YAML (merge into the existing sources, transforms and sink inputs; do not create duplicate YAML sections). The following describes the intended configuration; the final live YAML has not been captured verbatim.
+
+```yaml
+sources:
+  unifi_netconsole:
+    type: socket
+    mode: udp
+    address: "0.0.0.0:5515"
+    host_key: remote_ip
+    decoding:
+      codec: bytes
+
+transforms:
+  normalize_netconsole:
+    type: remap
+    inputs:
+      - unifi_netconsole
+    source: |
+      .message = strip_whitespace(string!(.message))
+      .source = "unifi_netconsole"
+      .host = string!(.remote_ip)
+
+sinks:
+  victorialogs:
+    inputs:
+      - normalize_journal
+      - normalize_netconsole
+    # Retain all other existing sink settings.
+```
+
+Retain the kernel message (including its own prefix and uptime timestamp) and use the receiver timestamp for event time. Do not infer severity from an unverified kernel prefix. The existing bounded NAS disk buffer is shared by both Vector inputs. No extra daemon is needed.
+
+```bash
+sudo -u vector vector validate /etc/vector/vector.yaml \
+  && sudo systemctl restart vector
+sudo ss -lunp | grep 5515
+printf 'Netconsole ingestion test\n' > /dev/udp/127.0.0.1/5515
+curl -fsS http://localhost:9428/select/logsql/query \
+  --data-urlencode 'query=_time:15m source:unifi_netconsole | stats by (host) count() as logs | sort by (logs) desc'
+```
+
+Verified 13 Netconsole messages from a real device and one local test message. Keep SIEM debug off for now; review diagnostic volume and relevance before enabling additional verbosity. UDP is best-effort: neither a receiver disk buffer nor downstream retries can recover datagrams lost before receipt. Restrict UDP 5514/5515 to trusted local senders and HTTP 9428 to trusted LAN clients; firewall isolation remains unverified. Never expose these listeners directly to the Internet.
 
 ## Phase 2: analysis and alerting
 
@@ -274,7 +350,7 @@ Hosting the central monitor on the NAS creates a blind spot if the NAS itself fa
 
 ## Additional source details (phase 1, except metrics)
 
-- UniFi: forward native syslog/CEF events directly to VictoriaLogs, including loop protection, port changes and WAN interruptions.
+- UniFi: SIEM syslog and optional Netconsole deployed; evaluate event taxonomy, CEF fields, activity volume and coverage (including loop protection, port changes and WAN interruptions).
 - Home Assistant OS: evaluate community Vector add-on for journal collection, permissions and buffering.
 - Loudness: collect application errors and ALSA/playback failures from the streamer journal when it is installed as a service.
 - System metrics: consider CPU, memory, temperature, disk and network telemetry separately when needed, subject to the NAS's resource budget.
