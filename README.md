@@ -11,6 +11,10 @@ Build and recovery notes for Raspberry Pi OS Lite on a separate boot device and 
 
 The archive streams from Drive. The cache holds recently accessed data and can temporarily hold the only copy of pending uploads.
 
+## Planned observability
+
+See [Observability design and rollout](OBSERVABILITY.md) for the planned lightweight VictoriaLogs and Vector deployment, functional health checks, independent alerting and future MCP integration. This is not part of the deployed NAS recovery procedure until installation and verification are complete.
+
 ## Prepare the new Pi
 
 Install Raspberry Pi OS on the boot device first. Set the hostname and create the login user using Raspberry Pi Imager. On the running Pi:
