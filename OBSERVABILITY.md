@@ -1,6 +1,6 @@
 # Pi NAS observability
 
-**Status:** NAS collection deployed and tested (29 December 2026); streamer, HAOS and UniFi pending.
+**Status:** NAS and streamer collection deployed (29 December 2026); HAOS and UniFi pending.
 
 ## Purpose
 
@@ -214,7 +214,36 @@ Confirmed manual JSON ingestion, journal ingestion, LAN explorer, zero VictoriaL
 
 Known warning: Vector startup statvfs permission denied during partition enumeration. Direct checks as vector confirmed NVMe capacity and writable data directory; cause not established. No permission relaxation made. Connection retries and sustained failure messages during deliberate outages are expected. The unused nas-temps.timer was disabled after its routine lifecycle messages accounted for roughly 82% of the initial log sample.
 
-Pending: reboot/missing-mount test, sustained load during backups, retention behaviour and firewall isolation. Streamer next; HAOS Vector add-on requires review, UniFi native syslog receiver/port and coverage require validation.
+Pending: reboot/missing-mount test, sustained load during backups, retention behaviour and firewall isolation. Streamer deployed (see below); HAOS Vector add-on requires review, UniFi native syslog receiver/port and coverage require validation.
+
+## Streamer deployment (29 December 2026)
+
+Raspberry Pi 4, ARM64 Debian 13.7, 905 MiB RAM, 5.2 GiB free on local boot filesystem. Vector 0.64.0 installed using the same APT procedure as NAS. Confirmed DNS resolution and HTTP 200 from `http://nas:9428/health`.
+
+Reuse the NAS Vector YAML exactly except:
+- `data_dir: /var/lib/vector` (local storage, independent of NFS).
+- Sink URI: `http://nas:9428/insert/jsonline?_stream_fields=host&_msg_field=message&_time_field=timestamp`.
+- Disk buffer `max_size: 314572800` (300 MiB). The original 256 MiB failed validation because Vector requires at least 268435488 bytes.
+- No NAS-specific systemd mount drop-in.
+
+Create the local directory with `sudo install -d -m 0750 -o vector -g vector /var/lib/vector`. Validate and enable with `sudo -u vector vector validate /etc/vector/vector.yaml && sudo systemctl enable --now vector`.
+
+Both hosts confirmed in central log queries:
+```bash
+curl -fsS http://nas:9428/select/logsql/query --data-urlencode 'query=_time:15m | stats by (host) count() as logs'
+```
+
+| Resource | Baseline | Startup | After 3 minutes |
+|---|---:|---:|---:|
+| RAM used | 257 MiB | 296 MiB | 283 MiB |
+| Available RAM | 648 MiB | 609 MiB | 622 MiB |
+| Swap used | 0 MiB | 73 MiB | 68 MiB |
+| Vector RSS | — | 112.6 MiB | 106.5 MiB |
+| Vector lifetime average CPU | — | 3.9% | 1.1% |
+
+Vector data initially 5.8 MiB. No startup errors or statvfs warning. Short vmstat sample showed 98–100% idle, no I/O wait or ongoing swap-out, minor swap-in. No tuning planned. Playback impact, reboot and remote outage recovery remain to be tested; full persistence test not repeated because the same buffering mechanism was tested on NAS.
+
+Next: UniFi native syslog, then HAOS.
 
 ## Phase 2: analysis and alerting
 
